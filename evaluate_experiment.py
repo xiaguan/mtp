@@ -64,6 +64,8 @@ def main() -> None:
         "plain_ce": 0.0,
         "greedy_acceptance_length": 0.0,
         "full_block_rate": 0.0,
+        "acceptance_vs_target_top1": 0.0,
+        "target_confidence_mean": 0.0,
         "selector_loss": 0.0,
         "selector_candidate_recall": 0.0,
         "selector_teacher_accuracy": 0.0,
@@ -85,13 +87,16 @@ def main() -> None:
             device="cuda",
         ).unsqueeze(0)
         input_ids = input_ids.to("cuda")
-        features = target_features(target, input_ids, draft.target_layer_ids)
+        features, final_hidden = target_features(
+            target, input_ids, draft.target_layer_ids
+        )
         output = compute_loss(
             target=target,
             draft=draft,
             input_ids=input_ids,
             features=features,
             anchors=anchors,
+            final_hidden=final_hidden,
             ngram_beta=architecture["ngram_beta"],
         )
         weight = anchors.numel()

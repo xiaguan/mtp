@@ -63,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-world-size", type=int, default=8)
     parser.add_argument("--resume", type=Path)
     parser.add_argument(
-        "--loss-objective", choices=("ce", "pal10", "ce_pal"), default="ce"
+        "--loss-objective", choices=("ce", "pal10", "ce_pal", "ce_pal_conf"), default="ce"
     )
     parser.add_argument("--allow-loss-objective-change", action="store_true")
     parser.add_argument("--allow-world-size-change", action="store_true")
@@ -373,6 +373,8 @@ def reduced_metrics(output: Any, world_size: int) -> torch.Tensor:
                     output.pal_loss,
                     output.proxy_acceptance_length,
                     output.greedy_acceptance_length,
+                    output.acceptance_vs_target_top1,
+                    output.target_confidence_mean,
                     output.selector_loss,
                     output.selector_candidate_recall,
                     output.selector_teacher_accuracy,
@@ -495,13 +497,16 @@ def main() -> None:
             input_ids, anchors, real_tokens, skipped_rows = collect_step_batch(
                 stream, tokenizer, args, draft.block_size, anchor_rng
             )
-            features = target_features(target, input_ids, draft.target_layer_ids)
+            features, final_hidden = target_features(
+                target, input_ids, draft.target_layer_ids
+            )
             optimizer.zero_grad(set_to_none=True)
             output = compute_loss(
                 target=target,
                 draft=draft,
                 input_ids=input_ids,
                 features=features,
+                final_hidden=final_hidden,
                 anchors=anchors,
                 ngram_beta=architecture["ngram_beta"],
                 loss_objective=args.loss_objective,
@@ -575,8 +580,8 @@ def main() -> None:
                 dist.reduce(elapsed_tensor, dst=0, op=dist.ReduceOp.MAX)
                 if rank == 0:
                     position_count = draft.block_size - 1
-                    position_ce = metrics[9 : 9 + position_count]
-                    position_accuracy = metrics[9 + position_count :]
+                    position_ce = metrics[11 : 11 + position_count]
+                    position_accuracy = metrics[11 + position_count :]
                     labels = counts[1].item() * position_count
                     record = {
                         "step": step,
@@ -590,10 +595,12 @@ def main() -> None:
                         "pal_loss": metrics[2].item(),
                         "proxy_acceptance_length": metrics[3].item(),
                         "greedy_acceptance_length": metrics[4].item(),
-                        "selector_loss": metrics[5].item(),
-                        "selector_candidate_recall": metrics[6].item(),
-                        "selector_teacher_accuracy": metrics[7].item(),
-                        "selector_path_acceptance_length": metrics[8].item(),
+                        "acceptance_vs_target_top1": metrics[5].item(),
+                        "target_confidence_mean": metrics[6].item(),
+                        "selector_loss": metrics[7].item(),
+                        "selector_candidate_recall": metrics[8].item(),
+                        "selector_teacher_accuracy": metrics[9].item(),
+                        "selector_path_acceptance_length": metrics[10].item(),
                         "position_ce": position_ce.tolist(),
                         "position_accuracy": position_accuracy.tolist(),
                         "global_gradient_norm_before_clip": (

@@ -28,16 +28,18 @@ from training_utils import (
 @torch.no_grad()
 def target_features(
     target: torch.nn.Module, input_ids: torch.Tensor, layer_ids: list[int]
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns (tapped features, final post-norm hidden) — both detached."""
     output = target.model(
         input_ids=input_ids,
         use_cache=False,
         output_hidden_states=True,
         return_dict=True,
     )
-    return torch.cat(
+    features = torch.cat(
         [output.hidden_states[layer_id + 1] for layer_id in layer_ids], dim=-1
     ).detach()
+    return features, output.hidden_states[-1].detach()
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,8 @@ class LossOutput:
     position_accuracy: torch.Tensor
     greedy_acceptance_length: torch.Tensor
     full_block_rate: torch.Tensor
+    acceptance_vs_target_top1: torch.Tensor
+    target_confidence_mean: torch.Tensor
     selector_loss: torch.Tensor
     selector_candidate_recall: torch.Tensor
     selector_teacher_accuracy: torch.Tensor
@@ -89,6 +93,7 @@ def compute_loss(
     ngram_beta: float,
     loss_objective: str = "ce",
     draft_forward: torch.nn.Module | None = None,
+    final_hidden: torch.Tensor | None = None,
 ) -> LossOutput:
     noise_ids, position_ids, attention_mask, block_tokens = build_dflash_batch(
         input_ids, anchors, draft.block_size, draft.mask_token_id
@@ -122,6 +127,27 @@ def compute_loss(
     else:
         logits = base_logits
         predicted = logits.argmax(dim=-1)
+    if final_hidden is not None:
+        # Target-model view of the supervised positions: the recorded token at
+        # anchor+j is predicted by the target from position anchor+j-1. All of
+        # this is metric/weight material, so no autograd graph is needed.
+        with torch.no_grad():
+            offsets = torch.arange(draft.block_size - 1, device=anchors.device)
+            positions = (anchors.unsqueeze(-1) + offsets).flatten(0, 1)
+            batch_index = torch.arange(
+                batch, device=anchors.device
+            ).repeat_interleave(anchors_per_sample)
+            predecessor_hidden = final_hidden[batch_index.unsqueeze(-1), positions]
+            target_logits = target.lm_head(predecessor_hidden).float()
+            recorded_logprob = target_logits.log_softmax(dim=-1).gather(
+                -1, target_ids.unsqueeze(-1)
+            ).squeeze(-1)
+            target_confidence = recorded_logprob.exp()
+            top1_match = predicted.eq(target_logits.argmax(dim=-1)).float()
+            acceptance_vs_target_top1 = 1 + top1_match.cumprod(dim=-1).sum(dim=-1).mean()
+    else:
+        target_confidence = None
+        acceptance_vs_target_top1 = None
     per_position_ce = F.cross_entropy(
         logits.float().flatten(0, 1), target_ids.flatten(), reduction="none"
     ).view_as(target_ids)
@@ -133,6 +159,14 @@ def compute_loss(
         token_objective = pal_loss + 0.1 * plain_ce
     elif loss_objective == "ce_pal":
         token_objective = plain_ce + pal_loss
+    elif loss_objective == "ce_pal_conf":
+        # Down-weight CE on tokens the target itself was unlikely to sample:
+        # those are realised sampling noise the draft cannot learn to predict.
+        assert target_confidence is not None, "ce_pal_conf needs final_hidden"
+        weighted_ce = (target_confidence * per_position_ce).sum() / (
+            target_confidence.sum() + 1e-6
+        )
+        token_objective = weighted_ce + pal_loss
     else:
         raise ValueError(f"unknown loss objective: {loss_objective}")
     accuracy = predicted.eq(target_ids).float()
@@ -175,6 +209,16 @@ def compute_loss(
         position_accuracy=accuracy.detach().mean(dim=0),
         greedy_acceptance_length=greedy_acceptance_length.detach(),
         full_block_rate=full_block_rate.detach(),
+        acceptance_vs_target_top1=(
+            acceptance_vs_target_top1
+            if acceptance_vs_target_top1 is not None
+            else plain_ce.detach().new_zeros(())
+        ),
+        target_confidence_mean=(
+            target_confidence.mean()
+            if target_confidence is not None
+            else plain_ce.detach().new_zeros(())
+        ),
         selector_loss=selector_loss.detach(),
         selector_candidate_recall=candidate_recall,
         selector_teacher_accuracy=teacher_accuracy,
@@ -342,7 +386,7 @@ def main() -> None:
         ).unsqueeze(0)
         torch.cuda.synchronize()
         started_step = time.perf_counter()
-        features = target_features(target, input_ids, draft.target_layer_ids)
+        features, final_hidden = target_features(target, input_ids, draft.target_layer_ids)
         optimizer.zero_grad(set_to_none=True)
         output = compute_loss(
             target=target,
