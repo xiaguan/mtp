@@ -31,15 +31,16 @@ from torch import nn
 def sinkhorn_knopp(logits: torch.Tensor, iterations: int = 20) -> torch.Tensor:
     """Project [..., n, n] logits onto the Birkhoff polytope (paper Eq. 12).
 
-    The max shift keeps exp() finite for any logit scale (normalisation is
-    invariant to it); the eps guards all-underflowed rows/columns from 0/0.
+    Runs the paper's exp-then-normalise iteration in log domain (subtracting
+    logsumexp is exactly dividing by the sum), which stays finite and exactly
+    normalised for any logit scale — the naive form overflows exp() once the
+    trained logits grow past the fp32 range.
     """
-    matrix = torch.exp(logits - logits.amax(dim=(-2, -1), keepdim=True))
-    eps = torch.finfo(matrix.dtype).tiny
+    log_matrix = logits
     for _ in range(iterations):
-        matrix = matrix / (matrix.sum(dim=-2, keepdim=True) + eps)
-        matrix = matrix / (matrix.sum(dim=-1, keepdim=True) + eps)
-    return matrix
+        log_matrix = log_matrix - log_matrix.logsumexp(dim=-2, keepdim=True)
+        log_matrix = log_matrix - log_matrix.logsumexp(dim=-1, keepdim=True)
+    return log_matrix.exp()
 
 
 class MHCConnection(nn.Module):
