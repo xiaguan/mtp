@@ -49,6 +49,7 @@ class LossOutput:
     position_ce: torch.Tensor
     position_accuracy: torch.Tensor
     greedy_acceptance_length: torch.Tensor
+    full_block_rate: torch.Tensor
     selector_loss: torch.Tensor
     selector_candidate_recall: torch.Tensor
     selector_teacher_accuracy: torch.Tensor
@@ -135,7 +136,11 @@ def compute_loss(
     else:
         raise ValueError(f"unknown loss objective: {loss_objective}")
     accuracy = predicted.eq(target_ids).float()
-    greedy_acceptance_length = 1 + accuracy.cumprod(dim=-1).sum(dim=-1).mean()
+    prefix_correct = accuracy.cumprod(dim=-1)
+    greedy_acceptance_length = 1 + prefix_correct.sum(dim=-1).mean()
+    # Fraction of anchor blocks whose entire supervised suffix is correct: these
+    # hit the block-size cap, so they bound how much a longer block could add.
+    full_block_rate = prefix_correct[:, -1].mean()
 
     if hasattr(draft, "candidate_selector"):
         selector = selector_objective(
@@ -169,6 +174,7 @@ def compute_loss(
         position_ce=per_position_ce.detach().mean(dim=0),
         position_accuracy=accuracy.detach().mean(dim=0),
         greedy_acceptance_length=greedy_acceptance_length.detach(),
+        full_block_rate=full_block_rate.detach(),
         selector_loss=selector_loss.detach(),
         selector_candidate_recall=candidate_recall,
         selector_teacher_accuracy=teacher_accuracy,

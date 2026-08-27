@@ -63,6 +63,7 @@ def main() -> None:
     totals = {
         "plain_ce": 0.0,
         "greedy_acceptance_length": 0.0,
+        "full_block_rate": 0.0,
         "selector_loss": 0.0,
         "selector_candidate_recall": 0.0,
         "selector_teacher_accuracy": 0.0,
