@@ -409,6 +409,7 @@ def configure_architecture(draft: nn.Module, experiment: str) -> dict[str, Any]:
     if experiment in {
         "two_tap",
         "two_tap_markov",
+        "two_tap_markov_mhc",
         "two_tap_selector",
         "two_tap_selector_ngram",
         "two_tap_gated_fusion",
@@ -460,11 +461,16 @@ def configure_architecture(draft: nn.Module, experiment: str) -> dict[str, Any]:
             draft.config.vocab_size, draft.config.hidden_size
         ).to(reference.device, reference.dtype)
 
-    if experiment == "two_tap_markov":
+    if experiment in {"two_tap_markov", "two_tap_markov_mhc"}:
         reference = next(draft.parameters())
         draft.markov_head = VanillaMarkovHead(draft.config.vocab_size).to(
             reference.device, reference.dtype
         )
+
+    if experiment == "two_tap_markov_mhc":
+        from mhc import wrap_mhc
+
+        wrap_mhc(draft)
 
     trainable = sum(parameter.numel() for parameter in draft.parameters())
     return {

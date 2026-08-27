@@ -13,6 +13,7 @@ EXPERIMENTS = (
     "baseline",
     "two_tap",
     "two_tap_markov",
+    "two_tap_markov_mhc",
     "two_tap_selector",
     "two_tap_selector_ngram",
     "two_tap_gated_fusion",
