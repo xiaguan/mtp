@@ -29,11 +29,16 @@ from torch import nn
 
 
 def sinkhorn_knopp(logits: torch.Tensor, iterations: int = 20) -> torch.Tensor:
-    """Project [..., n, n] logits onto the Birkhoff polytope (paper Eq. 12)."""
-    matrix = torch.exp(logits)
+    """Project [..., n, n] logits onto the Birkhoff polytope (paper Eq. 12).
+
+    The max shift keeps exp() finite for any logit scale (normalisation is
+    invariant to it); the eps guards all-underflowed rows/columns from 0/0.
+    """
+    matrix = torch.exp(logits - logits.amax(dim=(-2, -1), keepdim=True))
+    eps = torch.finfo(matrix.dtype).tiny
     for _ in range(iterations):
-        matrix = matrix / matrix.sum(dim=-2, keepdim=True)
-        matrix = matrix / matrix.sum(dim=-1, keepdim=True)
+        matrix = matrix / (matrix.sum(dim=-2, keepdim=True) + eps)
+        matrix = matrix / (matrix.sum(dim=-1, keepdim=True) + eps)
     return matrix
 
 

@@ -54,6 +54,16 @@ class SinkhornTest(unittest.TestCase):
         matrix = sinkhorn_knopp(3.0 * torch.eye(4))
         self.assertGreater(matrix.diagonal().min().item(), 0.8)
 
+    def test_extreme_logits_stay_finite_through_backward(self) -> None:
+        logits = (torch.randn(3, 4, 4) * 300).requires_grad_()
+        matrix = sinkhorn_knopp(logits)
+        self.assertTrue(matrix.isfinite().all())
+        torch.testing.assert_close(
+            matrix.sum(dim=-1), torch.ones(3, 4), atol=1e-4, rtol=0
+        )
+        matrix.square().sum().backward()
+        self.assertTrue(logits.grad.isfinite().all())
+
 
 class MHCEquivalenceTest(unittest.TestCase):
     def test_initial_forward_matches_plain_residual(self) -> None:
