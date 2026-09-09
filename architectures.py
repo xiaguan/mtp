@@ -57,7 +57,9 @@ def grouped_dynamic_mix(
 
 @functools.cache
 def _compiled_mix():
-    return torch.compile(grouped_dynamic_mix, dynamic=False)
+    # dynamic=None: static for training's fixed shapes, re-specialised to
+    # dynamic shapes when inference feeds a new length every step.
+    return torch.compile(grouped_dynamic_mix, dynamic=None)
 
 
 def dynamic_mix(hidden: torch.Tensor, *args) -> torch.Tensor:

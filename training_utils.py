@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import torch
 from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 from transformers import AttentionInterface
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 EXPERIMENTS = (
     "baseline",
@@ -274,7 +275,7 @@ def dflash_flex_attention_forward(
     attention_mask: BlockMask,
     scaling: float | None = None,
     **_: Any,
-) -> tuple[torch.Tensor, None]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """transformers AttentionInterface entry: block-sparse flex attention with GQA.
 
     Replaces the sdpa path, which had to densify the mask and repeat K/V to the
@@ -283,7 +284,11 @@ def dflash_flex_attention_forward(
     compile is used; inlined, the default flex backward is ~2.5x slower.
     """
     if not isinstance(attention_mask, BlockMask):
-        raise TypeError("dflash_flex expects a BlockMask from dflash_block_mask")
+        # Dense masks (evaluation, spec_generate) take the stock sdpa path.
+        return sdpa_attention_forward(
+            module, query, value=value, key=key, attention_mask=attention_mask,
+            scaling=scaling, **_,
+        )
     output = _tuned_flex_attention()(
         query, key, value, block_mask=attention_mask, scale=scaling, enable_gqa=True
     )

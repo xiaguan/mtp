@@ -20,6 +20,19 @@ class FlexMaskTest(unittest.TestCase):
         )
         self.assertTrue(torch.equal(flex, dense))
 
+    def test_dense_mask_falls_back_to_sdpa(self) -> None:
+        from types import SimpleNamespace
+        from training_utils import dflash_flex_attention_forward
+        torch.manual_seed(0)
+        module = SimpleNamespace(num_key_value_groups=2, is_causal=False, training=False)
+        q = torch.randn(1, 4, 6, 8); k = torch.randn(1, 2, 10, 8); v = torch.randn(1, 2, 10, 8)
+        mask = torch.rand(1, 1, 6, 10) > 0.3
+        mask[..., 0] = True
+        out, _ = dflash_flex_attention_forward(module, q, k, v, mask, scaling=8**-0.5)
+        kr, vr = k.repeat_interleave(2, dim=1), v.repeat_interleave(2, dim=1)
+        ref = torch.nn.functional.scaled_dot_product_attention(q, kr, vr, attn_mask=mask)
+        torch.testing.assert_close(out, ref.transpose(1, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
