@@ -12,9 +12,11 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoTokenizer
 
-from architectures import configure_architecture, selector_objective
+from architectures import configure_architecture
+from fused_head import chunked_log_prob, chunked_stats, markov_greedy_path
 from training_utils import (
     build_dflash_batch,
+    dflash_block_mask,
     capture_parameter_snapshot,
     gradient_norms,
     parameter_update_metrics,
@@ -61,14 +63,9 @@ class LossOutput:
 
 
 def proxy_acceptance_loss(
-    logits: torch.Tensor, target_ids: torch.Tensor
+    correct_log_probabilities: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    correct_log_probabilities = (
-        logits.float()
-        .log_softmax(dim=-1)
-        .gather(dim=-1, index=target_ids.unsqueeze(-1))
-        .squeeze(-1)
-    )
+    """PAL from per-position log p(target) [anchors, positions]: -log E[accepted length]."""
     prefix_log_probabilities = correct_log_probabilities.cumsum(dim=-1)
     log_proxy_acceptance = torch.logsumexp(
         torch.cat(
@@ -94,15 +91,21 @@ def compute_loss(
     loss_objective: str = "ce",
     draft_forward: torch.nn.Module | None = None,
     final_hidden: torch.Tensor | None = None,
+    with_metrics: bool = True,
 ) -> LossOutput:
+    """with_metrics=False skips the no-grad metric material (greedy path through
+    the Markov head, target-model confidence/top-1): ~50 TFLOP of vocabulary
+    GEMMs per rank that only the logged steps need. The objective is unchanged."""
     noise_ids, position_ids, attention_mask, block_tokens = build_dflash_batch(
         input_ids, anchors, draft.block_size, draft.mask_token_id
     )
     batch, anchors_per_sample = block_tokens.shape[:2]
-    if batch > 1 and hasattr(draft, "candidate_selector"):
-        raise ValueError("selector experiments require one sequence per step")
     noise_embedding = target.model.embed_tokens(noise_ids)
     forward_model = draft if draft_forward is None else draft_forward
+    if draft.config._attn_implementation == "dflash_flex":
+        attention_mask = dflash_block_mask(
+            anchors.to(input_ids.device), input_ids.shape[1], draft.block_size
+        )
     hidden = forward_model(
         target_hidden=features,
         noise_embedding=noise_embedding,
@@ -112,47 +115,65 @@ def compute_loss(
         is_causal=False,
     )
     hidden = hidden.view(batch, anchors_per_sample, draft.block_size, -1)[:, :, 1:, :]
-    total_anchors = batch * anchors_per_sample
-    base_logits = target.lm_head(hidden.flatten(1, 2)).view(
-        total_anchors, draft.block_size - 1, -1
-    )
+    if hasattr(draft, "candidate_selector"):
+        raise ValueError("selector experiments need the dense logits path, which was removed")
+    positions_per_anchor = draft.block_size - 1
     target_ids = block_tokens[:, :, 1:].flatten(0, 1)
     anchor_ids = block_tokens[:, :, 0].flatten()
+    hidden_rows = hidden.flatten(0, 2)
+    head_weight = target.lm_head.weight
     if hasattr(draft, "markov_head"):
         teacher_predecessors = torch.cat(
             (anchor_ids[:, None], target_ids[:, :-1]), dim=-1
         )
-        logits = draft.markov_head(base_logits, teacher_predecessors)
-        predicted = draft.markov_head.greedy_path(base_logits, anchor_ids)
+        predecessor = F.embedding(
+            teacher_predecessors.flatten(), draft.markov_head.predecessor_codebook
+        )
+        logprob, _ = chunked_log_prob(
+            hidden_rows,
+            head_weight,
+            target_ids.flatten(),
+            predecessor,
+            draft.markov_head.successor_codebook,
+        )
+        predicted = (
+            markov_greedy_path(
+                hidden.flatten(0, 1),
+                head_weight,
+                anchor_ids,
+                draft.markov_head.predecessor_codebook,
+                draft.markov_head.successor_codebook,
+            )
+            if with_metrics
+            else torch.full_like(target_ids, -1)
+        )
     else:
-        logits = base_logits
-        predicted = logits.argmax(dim=-1)
-    if final_hidden is not None:
+        logprob, predicted = chunked_log_prob(hidden_rows, head_weight, target_ids.flatten())
+        predicted = predicted.view_as(target_ids)
+    correct_log_probabilities = logprob.view_as(target_ids)
+    if final_hidden is not None and (with_metrics or loss_objective == "ce_pal_conf"):
         # Target-model view of the supervised positions: the recorded token at
         # anchor+j is predicted by the target from position anchor+j-1. All of
         # this is metric/weight material, so no autograd graph is needed.
         with torch.no_grad():
-            offsets = torch.arange(draft.block_size - 1, device=anchors.device)
+            offsets = torch.arange(positions_per_anchor, device=anchors.device)
             positions = (anchors.unsqueeze(-1) + offsets).flatten(0, 1)
             batch_index = torch.arange(
                 batch, device=anchors.device
             ).repeat_interleave(anchors_per_sample)
             predecessor_hidden = final_hidden[batch_index.unsqueeze(-1), positions]
-            target_logits = target.lm_head(predecessor_hidden).float()
-            recorded_logprob = target_logits.log_softmax(dim=-1).gather(
-                -1, target_ids.unsqueeze(-1)
-            ).squeeze(-1)
-            target_confidence = recorded_logprob.exp()
-            top1_match = predicted.eq(target_logits.argmax(dim=-1)).float()
+            recorded_logprob, target_top1 = chunked_stats(
+                predecessor_hidden.flatten(0, 1), head_weight, target_ids.flatten()
+            )
+            target_confidence = recorded_logprob.exp().view_as(target_ids)
+            top1_match = predicted.eq(target_top1.view_as(target_ids)).float()
             acceptance_vs_target_top1 = 1 + top1_match.cumprod(dim=-1).sum(dim=-1).mean()
     else:
         target_confidence = None
         acceptance_vs_target_top1 = None
-    per_position_ce = F.cross_entropy(
-        logits.float().flatten(0, 1), target_ids.flatten(), reduction="none"
-    ).view_as(target_ids)
+    per_position_ce = -correct_log_probabilities
     plain_ce = per_position_ce.mean()
-    pal_loss, proxy_acceptance_length = proxy_acceptance_loss(logits, target_ids)
+    pal_loss, proxy_acceptance_length = proxy_acceptance_loss(correct_log_probabilities)
     if loss_objective == "ce":
         token_objective = plain_ce
     elif loss_objective == "pal10":
@@ -176,29 +197,12 @@ def compute_loss(
     # hit the block-size cap, so they bound how much a longer block could add.
     full_block_rate = prefix_correct[:, -1].mean()
 
-    if hasattr(draft, "candidate_selector"):
-        selector = selector_objective(
-            draft.candidate_selector,
-            hidden[0],
-            logits,
-            target_ids,
-            anchor_ids,
-            input_ids[0],
-            anchors[0].tolist(),
-            ngram_beta,
-        )
-        selector_loss = selector.loss
-        objective = token_objective + selector_loss
-        candidate_recall = selector.candidate_recall
-        teacher_accuracy = selector.teacher_accuracy
-        selector_acceptance = 1 + selector.path_acceptance
-    else:
-        zero = plain_ce.detach().new_zeros(())
-        selector_loss = plain_ce * 0
-        objective = token_objective
-        candidate_recall = zero
-        teacher_accuracy = zero
-        selector_acceptance = zero
+    zero = plain_ce.detach().new_zeros(())
+    selector_loss = plain_ce * 0
+    objective = token_objective
+    candidate_recall = zero
+    teacher_accuracy = zero
+    selector_acceptance = zero
 
     return LossOutput(
         objective=objective,
@@ -227,47 +231,110 @@ def compute_loss(
 
 
 class OptimizerBundle:
-    def __init__(self, *optimizers: torch.optim.Optimizer) -> None:
+    """Steps fp32 master copies and writes them back into the bf16 model parameters.
+
+    Late in training the per-step relative update (~1e-3) sits below the bf16
+    mantissa spacing (~4e-3), so stepping the bf16 weights directly rounds most
+    of the update away (the 0827 run moved only 17% of its elements per step).
+    The masters accumulate those small steps and the bf16 weights track them.
+    """
+
+    def __init__(
+        self,
+        pairs: list[tuple[torch.nn.Parameter, torch.Tensor]],
+        *optimizers: torch.optim.Optimizer,
+    ) -> None:
+        self.pairs = pairs
         self.optimizers = optimizers
         self.param_groups = [
             group for optimizer in optimizers for group in optimizer.param_groups
         ]
 
     def zero_grad(self, *, set_to_none: bool = True) -> None:
-        for optimizer in self.optimizers:
-            optimizer.zero_grad(set_to_none=set_to_none)
+        for parameter, master in self.pairs:
+            parameter.grad = None
+            master.grad = None
 
+    @torch.no_grad()
     def step(self) -> None:
+        for parameter, master in self.pairs:
+            master.grad = (
+                None if parameter.grad is None else parameter.grad.to(master.dtype)
+            )
         for optimizer in self.optimizers:
             optimizer.step()
+        for parameter, master in self.pairs:
+            parameter.copy_(master)
 
-    def state_dict(self) -> list[dict[str, Any]]:
-        return [optimizer.state_dict() for optimizer in self.optimizers]
+    @torch.no_grad()
+    def reset_masters(self) -> None:
+        """Re-seed the masters from the (freshly loaded) model parameters."""
+        for parameter, master in self.pairs:
+            master.copy_(parameter)
 
-    def load_state_dict(self, states: list[dict[str, Any]]) -> None:
-        if len(states) != len(self.optimizers):
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "masters": [master for _, master in self.pairs],
+            "optimizers": [optimizer.state_dict() for optimizer in self.optimizers],
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict) or "masters" not in state:
+            raise ValueError(
+                "optimizer checkpoint predates fp32 master weights; "
+                "pass --reset-optimizer-state to rebuild the optimizer from the model"
+            )
+        if len(state["masters"]) != len(self.pairs) or len(
+            state["optimizers"]
+        ) != len(self.optimizers):
             raise ValueError("optimizer checkpoint has an unexpected group count")
-        for optimizer, state in zip(self.optimizers, states, strict=True):
-            optimizer.load_state_dict(state)
+        for (_, master), saved in zip(self.pairs, state["masters"], strict=True):
+            master.copy_(saved)
+        for optimizer, saved in zip(self.optimizers, state["optimizers"], strict=True):
+            optimizer.load_state_dict(saved)
 
     def set_learning_rate(self, learning_rate: float) -> None:
         for group in self.param_groups:
             group["lr"] = learning_rate
 
 
+def is_lookup_table(name: str) -> bool:
+    """Embedding-like tables (one row per token) take AdamW, not Muon.
+
+    Muon orthogonalises the whole gradient matrix and pushes every row with the
+    same RMS, including the ~150k token rows absent from the batch; AdamW leaves
+    unseen rows alone, which is what a lookup table wants.
+    """
+    return name.endswith("codebook")
+
+
 def build_optimizer(draft: torch.nn.Module, learning_rate: float) -> OptimizerBundle:
-    matrix_parameters = []
-    auxiliary_parameters = []
-    for parameter in draft.parameters():
-        if not parameter.requires_grad:
-            continue
-        if parameter.ndim == 2:
-            matrix_parameters.append(parameter)
-        else:
-            auxiliary_parameters.append(parameter)
+    trainable = [
+        (name, parameter)
+        for name, parameter in draft.named_parameters()
+        if parameter.requires_grad
+    ]
+    masters = {
+        name: parameter.detach().to(torch.float32).clone().requires_grad_(True)
+        for name, parameter in trainable
+    }
+
+    def takes_muon(name: str, parameter: torch.nn.Parameter) -> bool:
+        return parameter.ndim == 2 and not is_lookup_table(name)
+
+    matrix_parameters = [
+        masters[name] for name, parameter in trainable if takes_muon(name, parameter)
+    ]
+    auxiliary_parameters = [
+        masters[name]
+        for name, parameter in trainable
+        if not takes_muon(name, parameter)
+    ]
     if not matrix_parameters or not auxiliary_parameters:
         raise ValueError("Muon requires matrix and auxiliary parameter groups")
     return OptimizerBundle(
+        [(parameter, masters[name]) for name, parameter in trainable],
         torch.optim.Muon(
             matrix_parameters,
             lr=learning_rate,
@@ -312,6 +379,10 @@ def load_models(args: Any) -> tuple[Any, Any, Any]:
         attn_implementation="sdpa",
     ).to("cuda")
     draft.train()
+    # Block-sparse flex attention over build_dflash_batch's visibility rule
+    # (training_utils.dflash_flex_attention_forward); set post hoc because the
+    # remote-code class only validates the stock backends.
+    draft.config._attn_implementation = "dflash_flex"
     if draft.mask_token_id is None or draft.mask_token_id >= target.config.vocab_size:
         raise ValueError("draft mask token is incompatible with target vocabulary")
     return tokenizer, target, draft

@@ -67,6 +67,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--allow-loss-objective-change", action="store_true")
     parser.add_argument("--allow-world-size-change", action="store_true")
+    parser.add_argument(
+        "--reset-optimizer-state",
+        action="store_true",
+        help="resume the model weights only; rebuild optimizer state and fp32 masters",
+    )
+    parser.add_argument(
+        "--resume-rewarmup-steps",
+        type=int,
+        default=0,
+        help="linearly ramp the scheduled lr over this many steps after a resume",
+    )
     return parser.parse_args()
 
 
@@ -112,6 +123,10 @@ def validate_args(args: argparse.Namespace, world_size: int) -> None:
         raise ValueError("update-log-interval cannot be negative")
     if args.warmup_steps < 0:
         raise ValueError("warmup-steps cannot be negative")
+    if args.resume_rewarmup_steps < 0:
+        raise ValueError("resume-rewarmup-steps cannot be negative")
+    if (args.reset_optimizer_state or args.resume_rewarmup_steps) and not args.resume:
+        raise ValueError("reset-optimizer-state / resume-rewarmup-steps need --resume")
     if not 0 <= args.min_lr_ratio <= 1:
         raise ValueError("min-lr-ratio must be in [0, 1]")
     if args.max_grad_norm < 0:
@@ -133,6 +148,13 @@ def scheduled_learning_rate(
     progress = min(1.0, max(0.0, (step - warmup_steps) / decay_steps))
     cosine = 0.5 * (1 + math.cos(math.pi * progress))
     return base_learning_rate * (min_lr_ratio + (1 - min_lr_ratio) * cosine)
+
+
+def rewarmup_factor(step: int, start_step: int, rewarmup_steps: int) -> float:
+    """Ramp 0 -> 1 over `rewarmup_steps` after a resume with fresh optimizer state."""
+    if rewarmup_steps <= 0:
+        return 1.0
+    return min(1.0, (step - start_step) / rewarmup_steps)
 
 
 def configure_target_layers(
@@ -202,7 +224,12 @@ def collect_step_batch(
     block_size: int,
     anchor_rng: random.Random,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-    """Draw rows-per-step tokenizable rows, right-pad them into one batch.
+    """Draw rows-per-step tokenizable rows, right-pad them to max-length.
+
+    The pad is fixed (not the longest row) so every step has the same shapes:
+    the compiled mixers, flex-attention block mask and CUDA kernels are built
+    once instead of per distinct length. Padded positions are never visible
+    (a query only sees context strictly before its anchor).
 
     Returns (input_ids [B, L], anchors [B, A], real_token_count, skipped_rows).
     Anchors-per-sample stays fixed across the batch; rows with fewer valid
@@ -218,7 +245,7 @@ def collect_step_batch(
             continue
         samples.append(prepared)
 
-    longest = max(sample_ids.shape[1] for sample_ids, _ in samples)
+    longest = args.max_length
     real_tokens = sum(sample_ids.shape[1] for sample_ids, _ in samples)
     input_ids = torch.zeros(len(samples), longest, dtype=torch.long)
     anchor_matrix = torch.empty(len(samples), args.anchors_per_sample, dtype=torch.long)
@@ -335,6 +362,7 @@ def load_checkpoint(
     loss_objective: str,
     allow_loss_objective_change: bool,
     allow_world_size_change: bool,
+    reset_optimizer_state: bool,
 ) -> tuple[int, str, int]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if checkpoint["architecture"] != architecture:
@@ -358,7 +386,10 @@ def load_checkpoint(
     if rank >= len(checkpoint["runtime_by_rank"]):
         raise ValueError("checkpoint has no runtime state for this rank")
     draft.load_state_dict(checkpoint["model"], strict=True)
-    optimizer.load_state_dict(checkpoint["optimizers"])
+    if reset_optimizer_state:
+        optimizer.reset_masters()
+    else:
+        optimizer.load_state_dict(checkpoint["optimizers"])
     restore_runtime_state(checkpoint["runtime_by_rank"][rank], stream, anchor_rng)
     return int(checkpoint["step"]), checkpoint_loss_objective, checkpoint_world_size
 
@@ -429,14 +460,17 @@ def main() -> None:
                 args.loss_objective,
                 args.allow_loss_objective_change,
                 args.allow_world_size_change,
+                args.reset_optimizer_state,
             )
         final_step = args.stop_step if args.stop_step is not None else total_steps
         if not start_step < final_step <= total_steps:
             raise ValueError(
                 "stop-step must be after the resume step and at most steps"
             )
+        # Fixed shapes (max-length pad, fixed anchors × block) -> one static graph;
+        # DDP wraps the compiled module, all-reduce runs after the backward.
         distributed_draft = DistributedDataParallel(
-            draft,
+            torch.compile(draft, dynamic=False),
             device_ids=[local_rank],
             output_device=local_rank,
             broadcast_buffers=False,
@@ -461,6 +495,9 @@ def main() -> None:
                     "resumed_loss_objective": resumed_loss_objective,
                     "resumed_world_size": resumed_world_size,
                     "world_size_change_allowed": args.allow_world_size_change,
+                    "optimizer_state_reset": args.reset_optimizer_state,
+                    "resume_rewarmup_steps": args.resume_rewarmup_steps,
+                    "resume_checkpoint": str(args.resume) if args.resume else None,
                     "loss_objective_change_allowed": (args.allow_loss_objective_change),
                     "rows_per_step": args.rows_per_step,
                     "anchors_per_sample": args.anchors_per_sample,
@@ -500,6 +537,12 @@ def main() -> None:
             features, final_hidden = target_features(
                 target, input_ids, draft.target_layer_ids
             )
+            observe_update = args.update_log_interval > 0 and (
+                step == start_step + 1 or step % args.update_log_interval == 0
+            )
+            logged_step = (
+                step % args.log_interval == 0 or step == start_step + 1 or observe_update
+            )
             optimizer.zero_grad(set_to_none=True)
             output = compute_loss(
                 target=target,
@@ -511,6 +554,7 @@ def main() -> None:
                 ngram_beta=architecture["ngram_beta"],
                 loss_objective=args.loss_objective,
                 draft_forward=distributed_draft,
+                with_metrics=logged_step,
             )
             finite = torch.isfinite(output.objective.detach()).to(torch.int32)
             dist.all_reduce(finite, op=dist.ReduceOp.MIN)
@@ -535,9 +579,6 @@ def main() -> None:
                     grad_metrics = gradient_norms(draft)
                 dist.barrier()
 
-            observe_update = args.update_log_interval > 0 and (
-                step == start_step + 1 or step % args.update_log_interval == 0
-            )
             parameter_snapshot = (
                 capture_parameter_snapshot(draft)
                 if observe_update and rank == 0
@@ -552,7 +593,7 @@ def main() -> None:
                 args.learning_rate,
                 args.warmup_steps,
                 args.min_lr_ratio,
-            )
+            ) * rewarmup_factor(step, start_step, args.resume_rewarmup_steps)
             optimizer.set_learning_rate(learning_rate)
             optimizer.step()
             update_metrics = (
@@ -564,11 +605,7 @@ def main() -> None:
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - started_step
 
-            if (
-                step % args.log_interval == 0
-                or step == start_step + 1
-                or observe_update
-            ):
+            if logged_step:
                 metrics = reduced_metrics(output, world_size)
                 counts = torch.tensor(
                     [real_tokens, anchors.numel(), skipped_rows],

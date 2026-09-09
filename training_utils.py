@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import math
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -8,6 +9,8 @@ from typing import Any
 
 import pyarrow.parquet as pq
 import torch
+from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+from transformers import AttentionInterface
 
 EXPERIMENTS = (
     "baseline",
@@ -209,6 +212,85 @@ def build_dflash_batch(
         context_visible | same_draft_block,
         block_tokens,
     )
+
+
+def dflash_mask_mod(
+    anchors: torch.Tensor, sequence_length: int, block_size: int
+) -> Callable[..., torch.Tensor]:
+    """flex_attention mask_mod with build_dflash_batch's visibility rule.
+
+    Keys [0, sequence_length) are the target context, visible to a query when
+    they lie strictly before the query's anchor; keys beyond are draft rows,
+    visible only inside the query's own block.
+    """
+
+    def mask_mod(batch, _head, query, key):
+        anchor = anchors[batch, query // block_size]
+        context = (key < sequence_length) & (key < anchor)
+        same_block = (key >= sequence_length) & (
+            (key - sequence_length) // block_size == query // block_size
+        )
+        return context | same_block
+
+    return mask_mod
+
+
+FLEX_BLOCK_SIZE = 64  # draft blocks are 32 rows: 64-wide tiles waste half of a tile, 128 wastes 3/4
+
+
+def dflash_block_mask(
+    anchors: torch.Tensor, sequence_length: int, block_size: int
+) -> BlockMask:
+    """Block-sparse mask for the draft batch: draft rows only pay for their own
+    32-row block instead of the dense [rows, rows] draft-draft square."""
+    batch, anchors_per_sample = anchors.shape
+    query_length = anchors_per_sample * block_size
+    return create_block_mask(
+        dflash_mask_mod(anchors, sequence_length, block_size),
+        batch,
+        None,
+        query_length,
+        sequence_length + query_length,
+        device=anchors.device,
+        BLOCK_SIZE=FLEX_BLOCK_SIZE,
+    )
+
+
+@functools.cache
+def _tuned_flex_attention():
+    # Autotuned backward is ~2x faster than the default flex kernel here; shapes
+    # are static (fixed pad), so one compile serves the whole run.
+    return torch.compile(
+        flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs"
+    )
+
+
+@torch._dynamo.disable
+def dflash_flex_attention_forward(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: BlockMask,
+    scaling: float | None = None,
+    **_: Any,
+) -> tuple[torch.Tensor, None]:
+    """transformers AttentionInterface entry: block-sparse flex attention with GQA.
+
+    Replaces the sdpa path, which had to densify the mask and repeat K/V to the
+    query heads. Returns [batch, query, heads, head_dim] like the other backends.
+    Kept out of the outer model graph (dynamo.disable) so the autotuned flex
+    compile is used; inlined, the default flex backward is ~2.5x slower.
+    """
+    if not isinstance(attention_mask, BlockMask):
+        raise TypeError("dflash_flex expects a BlockMask from dflash_block_mask")
+    output = _tuned_flex_attention()(
+        query, key, value, block_mask=attention_mask, scale=scaling, enable_gqa=True
+    )
+    return output.transpose(1, 2).contiguous(), None
+
+
+AttentionInterface.register("dflash_flex", dflash_flex_attention_forward)
 
 
 def tensor_l2_norm(tensors: Iterable[torch.Tensor]) -> float:

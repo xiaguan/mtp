@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,6 +55,18 @@ def grouped_dynamic_mix(
     return output.view(batch, sequence_length, hidden_size)
 
 
+@functools.cache
+def _compiled_mix():
+    return torch.compile(grouped_dynamic_mix, dynamic=False)
+
+
+def dynamic_mix(hidden: torch.Tensor, *args) -> torch.Tensor:
+    """grouped_dynamic_mix fused by inductor on CUDA (its taps are otherwise ~10
+    element-wise kernels each way per call, 32 calls per forward); eager on CPU."""
+    eager = not hidden.is_cuda or torch.compiler.is_compiling()
+    return (grouped_dynamic_mix if eager else _compiled_mix())(hidden, *args)
+
+
 class GroupedDynamicMixer(nn.Module):
     def __init__(
         self,
@@ -90,7 +103,7 @@ class GroupedDynamicMixer(nn.Module):
         dynamic = self.kernel_projection(hidden).view(
             *hidden.shape[:-1], 2, len(self.offsets), groups
         )
-        mixed = grouped_dynamic_mix(
+        mixed = dynamic_mix(
             hidden,
             dynamic[..., 0, :, :],
             self.base_kernel[0],
@@ -103,7 +116,7 @@ class GroupedDynamicMixer(nn.Module):
     def finish(
         self, hidden: torch.Tensor, dynamic: torch.Tensor, block_size: int
     ) -> torch.Tensor:
-        return grouped_dynamic_mix(
+        return dynamic_mix(
             hidden,
             dynamic,
             self.base_kernel[1],

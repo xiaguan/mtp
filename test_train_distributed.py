@@ -90,7 +90,9 @@ class ProxyAcceptanceLossTest(unittest.TestCase):
         )
         target_ids = torch.tensor([[0, 1, 0], [1, 0, 1]])
 
-        loss, proxy = proxy_acceptance_loss(logits, target_ids)
+        loss, proxy = proxy_acceptance_loss(
+            logits.log_softmax(-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+        )
 
         probabilities = (
             logits.softmax(dim=-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
@@ -106,7 +108,9 @@ class ProxyAcceptanceLossTest(unittest.TestCase):
         target_ids = torch.zeros((2, 15), dtype=torch.long)
         logits[:, :, 0] = 30.0
 
-        loss, proxy = proxy_acceptance_loss(logits, target_ids)
+        loss, proxy = proxy_acceptance_loss(
+            logits.log_softmax(-1).gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+        )
 
         self.assertAlmostEqual(proxy.item(), 16.0, places=5)
         self.assertAlmostEqual(
